@@ -46,23 +46,65 @@ function modal(title,desc,label,placeholder,fn,value=''){
 let b=$('box'),e=$('entry');$('title').textContent=title;$('desc').textContent=desc;$('ok').textContent=label;e.hidden=!placeholder;e.placeholder=placeholder||'';e.value=value;e.readOnly=!!value;b.returnValue='';b.onclose=()=>{if(b.returnValue==='ok')fn?.(e.value.trim())};b.showModal();if(value)e.select()}
 let peer,conn,host=false,stream,call,mode='',url='',revision=0,live=false
 const status=s=>$('status').textContent=s,send=m=>{if(conn?.open)conn.send(m)}
+let bridge,secret,roomId
+async function relay(room,p){
+const enc=new TextEncoder(),dec=new TextDecoder(),bytes=s=>[...enc.encode(s)],field=s=>{let a=bytes(s);return [a.length>>8,a.length&255,...a]}
+const digest=async s=>new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(s)))
+const key=await crypto.subtle.importKey('raw',await digest('secret:'+room),'AES-GCM',false,['encrypt','decrypt'])
+const topic='qz/'+Array.from(await digest('channel:'+room),b=>b.toString(16).padStart(2,'0')).join('')
+let me=crypto.randomUUID(),other,last=Date.now(),seq=0,seen=0,active=true,ws,ready=false,connected=false,callbacks={},queue=Promise.resolve(),recv=Promise.resolve()
+let d={relay:true,open:false,on:(k,f)=>callbacks[k]=f,send:m=>publish({data:m}),close:()=>{if(!active)return;active=false;clearInterval(clock);ws?.close();d.open=false;callbacks.close?.()}}
+const clock=setInterval(()=>{if(p!==peer||p.destroyed||conn?.open&&conn!==d)return d.close()
+if(d.open&&Date.now()-last>18000)return d.close()
+if(ready&&(!host||d.open))publish({hello:true});else if(ready)packet(192,[])},2500)
+bridge=d
+function packet(type,a){if(ws?.readyState!==1)return;let n=a.length,head=[type];do{let b=n%128;n=Math.floor(n/128);head.push(b+(n?128:0))}while(n);ws.send(Uint8Array.from([...head,...a]))}
+function publish(m){queue=queue.then(async()=>{if(!ready)return;let iv=crypto.getRandomValues(new Uint8Array(12)),msg=enc.encode(JSON.stringify({...m,me,host,to:other,seq:++seq,ts:Date.now()}));if(msg.length>15000)return
+let body=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,msg);packet(48,[...field(topic),...iv,...new Uint8Array(body)])}).catch(()=>{})}
+async function read(a){let i=1;while(i<5&&a[i++]&128){}
+if(a[0]===32&&a[i+1]===0){packet(130,[0,1,...field(topic),0]);return}
+if(a[0]===144){ready=true;if(!host)publish({hello:true});return}
+if(a[0]!==48||a.length>18000)return
+i+=2+256*a[i]+a[i+1]
+let m=JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:a.slice(i,i+12)},key,a.slice(i+12))))
+if(!active||p!==peer||m.host===host||m.to&&m.to!==me||other&&other!==m.me||m.seq<=seen||Math.abs(Date.now()-m.ts)>300000||conn?.open&&conn!==d)return
+other=m.me;last=Date.now();seen=m.seq
+if(!connected){connected=true;attach(d);d.open=true;publish({hello:true});callbacks.open()}
+if(m.data)callbacks.data(m.data)}
+let tries=0
+function dial(){if(!active)return
+let socket=ws=new WebSocket(['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'][tries++%2],'mqtt');socket.binaryType='arraybuffer'
+let limit=setTimeout(()=>{if(!ready)socket.close()},7000)
+socket.onopen=()=>packet(16,[...field('MQTT'),4,2,30,...field('qz'+me.slice(0,18))])
+socket.onmessage=e=>{recv=recv.then(()=>read(new Uint8Array(e.data))).catch(()=>{})}
+socket.onclose=()=>{clearTimeout(limit);ready=false;if(active)setTimeout(dial,1500)}
+}
+dial()
+}
+
 function start(code){
+let target=code?.split("~")[1];code=code?.split("~")[0]
+bridge?.close()
+secret=code||'qz-'+crypto.randomUUID()
+roomId='qz-'+crypto.randomUUID()
+
 if(peer)peer.destroy()
 host=!code;status('Connecting…')
-let p=peer=new Peer('qz-'+crypto.randomUUID(),{secure:true})
+let p=peer=new Peer(roomId,{secure:true})
+setTimeout(()=>{if(peer===p&&!conn?.open)relay(secret,p)},4500)
 setTimeout(()=>{if(peer===p&&!conn?.open&&(!p.open||!host)){status("Connection timed out");toast("Try joining again on a different network. Allow WebRTC and disable VPN if possible.")}},25000)
-p.on('error',e=>{if(p===peer){status('Connection issue');toast('Check the room code and network, then try again. '+e.type)}})
+p.on('error',e=>{if(p===peer&&!conn?.open){status('Connection issue');toast('Check the room code and network, then try again. '+e.type)}})
 p.on('open',id=>{if(p!==peer)return
-if(host){status('Waiting for a friend');copyRoom()}else attach(p.connect(code,{reliable:true}))})
+if(host){status('Waiting for a friend');copyRoom()}else attach(p.connect(target,{reliable:true}))})
 p.on('connection',d=>{if(!host||conn?.open){d.on('open',()=>d.close());return}attach(d)})
 p.on('call',a=>{if(!conn?.open||a.peer!==conn.peer)return;a.answer();a.on('stream',s=>{if(mode==='remote'&&v.srcObject===s)return;clear();show('remote');v.srcObject=s;v.muted=false;run()});a.on('close',()=>{if(mode==='remote')clear()})})
 }
-function copyRoom(){let id=peer.id,link=location.protocol==='file:'?id:location.href.split('#')[0]+'#'+id
+function copyRoom(){let id=secret+'~'+roomId,link=location.protocol==='file:'?id:location.href.split('#')[0]+'#'+id
 modal('Save the second seat','Keep this page open. Share the link with someone who has site access, or send the room code to someone using the downloaded page. Room code — '+id,'Copy invite','Invite',async s=>{try{await navigator.clipboard.writeText(s);toast('Invite copied')}catch{prompt('Copy this invite',s)}},link)}
 function attach(d){
-d.on('open',()=>{if(peer.destroyed||conn?.open&&conn!==d)return d.close();conn=d;status('2 / 2 seats · Connected');$('invite').textContent='Leave room';$('join').hidden=true;send({ready:true})})
+d.on('open',()=>{if(!peer||peer.destroyed||conn?.open&&conn!==d)return d.close();conn=d;status(d.relay?'2 / 2 seats · Sync relay':'2 / 2 seats · Connected');$('share').disabled=!!d.relay;$('tip').textContent=d.relay?'Encrypted sync active. Use Add video or Test sync. Live tabs require a direct connection.':'Connected directly. Both of you can control video links.';$('invite').textContent='Leave room';$('join').hidden=true;send({ready:true})})
 d.on('data',m=>{if(conn!==d||!m)return
-if(m.ready){if(stream)broadcast();else if(mode==='video'&&host)sync(true);else if(!host)send({offer:url});return}
+if(m.ready){if(stream&&d.relay){clear();toast('Use Add video for this connection.')}else if(stream)broadcast();else if(mode==='video'&&host)sync(true);else if(!host)send({offer:url});return}
 if(host&&m.offer&&!mode)loadVideo(m.offer,true)
 if(m.emoji)react(m.emoji)
 if(m.close)clear()
@@ -71,12 +113,12 @@ if(mode==='video'&&Number.isFinite(m.t)&&typeof m.paused==='boolean'){
 if(m.tick&&(!live||Math.abs(v.currentTime-m.t)<1.2))return
 v.currentTime=m.t;if(!m.tick){live=!m.paused;if(live)run();else v.pause()}}
 })
-d.on('close',()=>{if(conn===d){conn=null;if(mode==='remote'||stream)clear();status('Friend disconnected');$('join').hidden=false;$('invite').textContent='Invite a friend'}})
+d.on('close',()=>{if(conn===d){conn=null;$('share').disabled=false;if(mode==='remote'||stream)clear();status('Friend disconnected');$('join').hidden=false;$('invite').textContent='Invite a friend'}})
 }
 $('invite').onclick=()=>{if(conn?.open){conn.close();clear();peer.destroy();peer=null;status('1 / 2 seats');$('join').hidden=false;$('invite').textContent='Invite a friend'}else if(host&&peer?.open)copyRoom();else start()}
-function join(s){let id=s.split('#').pop();if(/^qz-[a-f0-9-]{36}$/.test(id))start(id);else toast('Paste a complete invite or room code.')}
+function join(s){let id=s.split('#').pop();if(/^qz-[a-f0-9-]{36}~qz-[a-f0-9-]{36}$/.test(id))start(id);else toast('Paste a complete invite or room code.')}
 $('join').onclick=()=>modal('Join a room','Paste the invite from your friend.','Join','Room code or link',join)
-if(location.hash.startsWith('#qz-')){let id=location.hash.slice(1);history.replaceState(null,'',location.href.split('#')[0]);modal('Your seat is ready','Join this two-person screening? Your browser will connect directly to your friend.','Join room',null,()=>join(id))}
+if(location.hash.startsWith('#qz-')){let id=location.hash.slice(1);history.replaceState(null,'',location.href.split('#')[0]);modal('Your seat is ready','Join this two-person screening? Use a direct connection or encrypted playback relay. Keep this invite private.','Join room',null,()=>join(id))}
 function show(m){mode=m;v.hidden=$('bar').hidden=false;c.hidden=$('welcome').hidden=true;for(let id of ['back','seek','time'])$(id).hidden=m!=='video';$('play').hidden=m==='local';$('sound').hidden=m==='local';$('stop').textContent=m==='local'?'Stop sharing':'Close'}
 function clear(){mode=url='';live=false;call?.close();call=null;stream?.getTracks().forEach(t=>t.stop());stream=null;v.pause();v.srcObject=null;v.removeAttribute('src');v.load();v.hidden=$('bar').hidden=true;c.hidden=$('welcome').hidden=false}
 function run(){v.play().catch(e=>{if(e.name==='NotAllowedError')toast('Click Play to enable playback on this device.')})}
@@ -102,7 +144,7 @@ let emojis=['❤️','😂','🥹','😮','🍿']
 function react(e){if(!emojis.includes(e))return;let s=document.createElement('span');s.textContent=e;s.style.right=Math.random()*130+'px';$('burst').append(s);setTimeout(()=>s.remove(),2100)}
 for(let e of emojis){let b=document.createElement('button');b.textContent=e;b.onclick=()=>{react(e);send({emoji:e})};$('reactions').append(b)}
 $('test').onclick=()=>{if(mode)return toast('Close the current video first.');loadVideo(new URL('sync.mp4',location.href).href,true)}
-$('help').onclick=()=>modal('Movie night for two','Choose Invite a friend and send the invite privately. Keep both pages open. PeerJS Cloud introduces your browsers. Some networks block direct connections. For shared controls, load a direct video link and press Play. For other sites, open the video in another Chrome tab, choose Share tab and include tab audio. Everything visible in that tab is shared. Protected video may appear black.','Got it')
+$('help').onclick=()=>modal('Movie night for two','Choose Invite a friend and send the invite privately. Keep both pages open. PeerJS Cloud introduces your browsers. If direct pairing fails, encrypted controls and video links can travel through EMQX or HiveMQ public MQTT brokers. Keep your invite private. Some networks block direct connections. For shared controls, load a direct video link and press Play. For other sites, open the video in another Chrome tab, choose Share tab and include tab audio. Everything visible in that tab is shared. Protected video may appear black.','Got it')
 
 </script></html>
 <!--Copyright (c) 2015 Michelle Bu and Eric Zhang, http://peerjs.com
